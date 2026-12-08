@@ -1,8 +1,9 @@
 # Architecture
 
 `anisette-rs` provisions a Windows anisette identity and generates the headers
-used by Apple account clients. The runtime is native Rust and evaluates bounded
-arithmetic profiles; it does not execute Apple binaries.
+used by Apple account clients. Provisioning, authenticated state decoding, and
+OTP generation are native Rust algorithms included in the repository along with
+their protocol parameters.
 
 ## Runtime flow
 
@@ -10,12 +11,15 @@ Provisioning has four steps:
 
 1. Derive a machine identity from explicit Windows hardware values.
 2. Fetch SPIM from Apple's machine-provisioning service.
-3. Evaluate the start profile to produce CPIM and session state.
-4. Send CPIM to Apple, evaluate the finish and decode profiles, and store the
-   resulting OTP state.
+3. Authenticate SPIM and generate CPIM plus a private one-use session using fresh
+   kernel entropy and the hardware binding.
+4. Send CPIM to Apple, authenticate and decrypt PTM with the returned trust key,
+   verify the session binding, and persist an authenticated native ADI file.
 
-Header generation evaluates the stored OTP state with the current 30-second
-time slot. Provisioning and header generation use the same factory identity.
+Header generation authenticates and decodes the stored file and computes the
+OTP for the current 30-second time slot. Provisioning and header generation use
+the same stored machine identity. `provision` reuses valid existing state and
+rejects different hardware inputs without replacing that state.
 
 ## Machine identity
 
@@ -38,26 +42,27 @@ the device ID.
 Hardware values are always supplied explicitly. Linux hardware values are not
 substituted for Windows values.
 
-## Factory
+## Native ADI implementation
 
-A factory binds one machine identity to four artifacts:
+`src/native_adi` implements the packet authentication, AES key-schedule decoding,
+hardware-dependent transforms, state-file key derivation, and Windows GrandSlam
+OTP. These formulas and generic protocol parameters are adapted from the MIT
+`apple-auth` implementation at the revision in `THIRD_PARTY_NOTICES.md`.
+The parameters are included as fixed algorithm data.
 
-- start profile
-- finish profile
-- state-decoding profile
-- OTP proof profile
+Fresh provisioning uses `/dev/urandom`. Pending sessions are bounded to 32 and
+consumed on finish, including failures. Secret-bearing owned buffers and session
+material are zeroed on drop. Packet/file authentication, fixed field sizes, AES
+key expansion, and the server's echoed session random are checked before use.
 
-Each stage manifest defines its input segments, output size, and profile
-fingerprint. Artifact paths are sibling files of the factory configuration.
-Profiles and state are rejected when their fingerprints or identities differ.
+The file codec derives its key from a 20-byte hardware binding plus a random
+file prefix. It checks an authenticated digest before decrypting the CBC body,
+then validates the Windows profile's typed records. Files use version 3.
+The persisted engine envelope contains `native_version: 1`, the machine
+identity, hardware binding, and encoded file. It does not need the original
+hardware JSON or root certificate for headers or service restart.
 
-Profiles are typed bit-vector graphs containing scalar operations, lookup
-tables, bounded arrays, and path guards. They contain no instruction decoder,
-program counter, system calls, or host pointers.
-
-Random input segments use kernel entropy. When a path guard rejects a random
-choice, the sampler changes dependent random bytes and reevaluates the full
-profile. Fixed inputs are never modified.
+Exported OTP states also work through `NativeOtpProgram`.
 
 ## Provisioning transport
 
@@ -75,12 +80,14 @@ Provisioning is anonymous and does not accept Apple account credentials.
 
 ## OTP generation
 
-OTP generation builds a padded 55-byte message from the decoded state and the
-current 30-second time slot. A CoreADI-specific, SHA-256-shaped compression
-function produces eight context words for the OTP proof profile.
+OTP generation decodes the stored seed and secondary key material, builds a
+55-byte message from the seed and current 30-second time slot, and applies the
+ADI-specific hash and AES CBC MAC. Counters are checked unsigned 32-bit values;
+out-of-range clocks fail explicitly.
 
 The final OTP contains an eight-byte prefix, a 16-byte proof, and a four-byte
-suffix. Machine data is 60 bytes.
+suffix. Machine data is 60 bytes. The exported-state path uses the independently
+verified Rust proof implementation.
 
 ## State
 
